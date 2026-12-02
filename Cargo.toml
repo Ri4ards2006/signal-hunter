@@ -1,0 +1,12 @@
+[package]
+name = "signal-hunter"
+version = "0.1.0"
+edition = "2021"
+description = "RF VNA resonance hunting game built on RF-Vector-Sweeper S11 RLC physics"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
