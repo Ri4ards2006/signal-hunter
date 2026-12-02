@@ -2,6 +2,7 @@
 name = "signal-hunter"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 description = "RF VNA resonance hunting game built on RF-Vector-Sweeper S11 RLC physics"
 license = "MIT"
 

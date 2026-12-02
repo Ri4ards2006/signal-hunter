@@ -1,9 +1,20 @@
-name: Rust CI
-on: [push, pull_request]
+name: Rust CI (Hardened)
+
+on:
+  push:
+    branches: [feat/hardening, main]
+  pull_request:
+
 jobs:
-  test:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test && cargo build --release
+        with:
+          components: rustfmt, clippy
+      - run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release

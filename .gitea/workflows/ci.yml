@@ -1,0 +1,15 @@
+name: Gitea Rust CI (Hardened)
+
+on:
+  push:
+    branches: [feat/hardening, main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
