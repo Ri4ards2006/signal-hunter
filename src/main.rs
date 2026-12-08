@@ -1,4 +1,11 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
+use std::process::ExitCode;
+
+const MIN_FREQ_MHZ: f64 = 400.0;
+const MAX_FREQ_MHZ: f64 = 920.0;
+const LOCK_TOLERANCE_MHZ: f64 = 2.0;
+const SWEEP_POINTS: usize = 25;
+const DEFAULT_BUDGET: usize = 10;
 
 /// Physically grounded S11 Return-Loss (dB) model of a hidden RLC resonance.
 #[derive(Debug, Clone, Copy)]
@@ -6,6 +13,14 @@ pub struct HiddenTarget {
     pub center_mhz: f64,
     pub q_factor: f64,
     pub depth: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutcome {
+    Locked,
+    Missed,
+    OutOfBudget,
+    Quit,
 }
 
 impl HiddenTarget {
@@ -35,7 +50,7 @@ impl HiddenTarget {
         let pts = points.max(2);
         let step = (stop_mhz - start_mhz) / ((pts - 1) as f64);
         let mut best_f = start_mhz;
-        let mut best_rl = 0.0f64;
+        let mut best_rl = f64::NEG_INFINITY;
         for i in 0..pts {
             let f = start_mhz + (i as f64) * step;
             let rl = self.return_loss_db(f);
@@ -48,62 +63,145 @@ impl HiddenTarget {
     }
 }
 
-fn main() {
+pub fn run_session<R: BufRead, W: Write>(
+    target: HiddenTarget,
+    initial_budget: usize,
+    mut reader: R,
+    writer: &mut W,
+) -> io::Result<SessionOutcome> {
+    let mut budget = initial_budget;
+
+    writeln!(writer, "=== SIGNAL-HUNTER (RF VNA Resonance Game) ===")?;
+    writeln!(
+        writer,
+        "Find the hidden antenna resonance in [{MIN_FREQ_MHZ:.1} .. {MAX_FREQ_MHZ:.1} MHz] within {budget} sweeps!"
+    )?;
+    writeln!(
+        writer,
+        "Commands: `sweep <start_mhz> <stop_mhz>` | `lock <freq_mhz>` | `quit`\n"
+    )?;
+
+    let mut line = String::new();
+    loop {
+        write!(writer, "[budget={budget}] > ")?;
+        writer.flush()?;
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            if budget == 0 {
+                writeln!(
+                    writer,
+                    "Out of budget! Hidden resonance was at {:.2} MHz.",
+                    target.center_mhz
+                )?;
+                return Ok(SessionOutcome::OutOfBudget);
+            }
+            writeln!(
+                writer,
+                "Session ended with {budget} sweep(s) remaining. Hidden resonance was at {:.2} MHz.",
+                target.center_mhz
+            )?;
+            return Ok(SessionOutcome::Quit);
+        }
+
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            [] => continue,
+            ["quit"] | ["q"] => {
+                if budget == 0 {
+                    writeln!(
+                        writer,
+                        "Out of budget! Hidden resonance was at {:.2} MHz.",
+                        target.center_mhz
+                    )?;
+                    return Ok(SessionOutcome::OutOfBudget);
+                }
+                writeln!(
+                    writer,
+                    "Quit with {budget} sweep(s) remaining. Hidden resonance was at {:.2} MHz.",
+                    target.center_mhz
+                )?;
+                return Ok(SessionOutcome::Quit);
+            }
+            ["sweep", a, b] => {
+                if budget == 0 {
+                    writeln!(
+                        writer,
+                        "  No sweeps remaining. Use `lock <freq_mhz>` to submit your guess or `quit`."
+                    )?;
+                    continue;
+                }
+                match (a.parse::<f64>(), b.parse::<f64>()) {
+                    (Ok(s), Ok(e)) if s.is_finite() && e.is_finite() => {
+                        if s < e && s >= MIN_FREQ_MHZ && e <= MAX_FREQ_MHZ {
+                            budget -= 1;
+                            let (bf, brl) = target.sweep_band(s, e, SWEEP_POINTS);
+                            writeln!(
+                                writer,
+                                "  Peak in [{s:.1}..{e:.1} MHz]: f={bf:.2} MHz  RL={brl:.2} dB"
+                            )?;
+                        } else {
+                            writeln!(
+                                writer,
+                                "  Invalid band (must satisfy 400 <= start < stop <= 920)."
+                            )?;
+                        }
+                    }
+                    _ => {
+                        writeln!(
+                            writer,
+                            "  Invalid numeric frequency (usage: sweep <start_mhz> <stop_mhz>)."
+                        )?;
+                    }
+                }
+            }
+            ["lock", f] => match f.parse::<f64>() {
+                Ok(guess) if guess.is_finite() => {
+                    let err = (guess - target.center_mhz).abs();
+                    if err <= LOCK_TOLERANCE_MHZ {
+                        writeln!(
+                            writer,
+                            "  LOCKED! Target was {:.2} MHz (err={err:.2} MHz, remaining budget={budget}).",
+                            target.center_mhz
+                        )?;
+                        return Ok(SessionOutcome::Locked);
+                    }
+                    writeln!(
+                        writer,
+                        "  MISS! Target was {:.2} MHz (err={err:.2} MHz).",
+                        target.center_mhz
+                    )?;
+                    return Ok(SessionOutcome::Missed);
+                }
+                _ => {
+                    writeln!(
+                        writer,
+                        "  Invalid numeric frequency (usage: lock <freq_mhz>)."
+                    )?;
+                }
+            },
+            _ => writeln!(writer, "  Usage: sweep 400 650 | lock 433.9 | quit")?,
+        }
+    }
+}
+
+fn main() -> ExitCode {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(42);
     let target = HiddenTarget::from_seed(seed);
-    let mut budget = 10usize;
-
-    println!("=== SIGNAL-HUNTER (RF VNA Resonance Game) ===");
-    println!("Find the hidden antenna resonance in [400.0 .. 920.0 MHz] within {budget} sweeps!");
-    println!("Commands: `sweep <start_mhz> <stop_mhz>` | `lock <freq_mhz>` | `quit`\n");
 
     let stdin = io::stdin();
-    let mut line = String::new();
-    while budget > 0 {
-        print!("[budget={budget}] > ");
-        let _ = io::stdout().flush();
-        line.clear();
-        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        match parts.as_slice() {
-            ["quit"] | ["q"] => break,
-            ["sweep", a, b] => {
-                if let (Ok(s), Ok(e)) = (a.parse::<f64>(), b.parse::<f64>()) {
-                    if s < e && s >= 400.0 && e <= 920.0 {
-                        budget -= 1;
-                        let (bf, brl) = target.sweep_band(s, e, 25);
-                        println!("  Peak in [{s:.1}..{e:.1} MHz]: f={bf:.2} MHz  RL={brl:.2} dB");
-                    } else {
-                        println!("  Invalid band (must satisfy 400 <= start < stop <= 920).");
-                    }
-                }
-            }
-            ["lock", f] => {
-                if let Ok(guess) = f.parse::<f64>() {
-                    let err = (guess - target.center_mhz).abs();
-                    if err <= 2.0 {
-                        println!("  LOCKED! Target was {:.2} MHz (err={err:.2} MHz, remaining budget={budget}).", target.center_mhz);
-                    } else {
-                        println!(
-                            "  MISS! Target was {:.2} MHz (err={err:.2} MHz).",
-                            target.center_mhz
-                        );
-                    }
-                    return;
-                }
-            }
-            _ => println!("  Usage: sweep 400 650 | lock 433.9 | quit"),
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    match run_session(target, DEFAULT_BUDGET, stdin.lock(), &mut out) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("I/O error: {e}");
+            ExitCode::FAILURE
         }
     }
-    println!(
-        "Out of budget! Hidden resonance was at {:.2} MHz.",
-        target.center_mhz
-    );
 }
 
 #[cfg(test)]
@@ -224,5 +322,85 @@ mod tests {
         let a = HiddenTarget::from_seed(1);
         let b = HiddenTarget::from_seed(2);
         assert!((a.center_mhz - b.center_mhz).abs() > 1e-3);
+    }
+
+    #[test]
+    fn session_reports_invalid_numeric_args_without_consuming_budget() {
+        let t = HiddenTarget {
+            center_mhz: 500.0,
+            q_factor: 32.0,
+            depth: 0.94,
+        };
+        let input = b"sweep abc def\nsweep 400 NaN\nlock xyz\nlock NaN\nlock inf\nlock 500.5\n";
+        let mut out = Vec::new();
+        let outcome = run_session(t, 2, &input[..], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(outcome, SessionOutcome::Locked);
+        assert!(text.contains("Invalid numeric frequency (usage: sweep <start_mhz> <stop_mhz>)."));
+        assert!(text.contains("Invalid numeric frequency (usage: lock <freq_mhz>)."));
+        assert!(text.contains("remaining budget=2"));
+    }
+
+    #[test]
+    fn session_allows_final_lock_after_last_sweep() {
+        let t = HiddenTarget {
+            center_mhz: 500.0,
+            q_factor: 32.0,
+            depth: 0.94,
+        };
+        let input = b"sweep 400 600\nsweep 450 550\nlock 500.0\n";
+        let mut out = Vec::new();
+        let outcome = run_session(t, 1, &input[..], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(outcome, SessionOutcome::Locked);
+        assert!(text.contains("No sweeps remaining."));
+        assert!(text.contains("LOCKED!"));
+    }
+
+    #[test]
+    fn session_quit_with_budget_does_not_claim_out_of_budget() {
+        let t = HiddenTarget {
+            center_mhz: 612.5,
+            q_factor: 32.0,
+            depth: 0.94,
+        };
+        let input = b"\n  \nquit\n";
+        let mut out = Vec::new();
+        let outcome = run_session(t, 5, &input[..], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(outcome, SessionOutcome::Quit);
+        assert!(!text.contains("Out of budget!"));
+        assert!(!text.contains("Usage:"));
+        assert!(text.contains("Quit with 5 sweep(s) remaining."));
+    }
+
+    #[test]
+    fn session_eof_at_zero_budget_reports_out_of_budget() {
+        let t = HiddenTarget {
+            center_mhz: 612.5,
+            q_factor: 32.0,
+            depth: 0.94,
+        };
+        let input = b"sweep 400 700\n";
+        let mut out = Vec::new();
+        let outcome = run_session(t, 1, &input[..], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(outcome, SessionOutcome::OutOfBudget);
+        assert!(text.contains("Out of budget!"));
+    }
+
+    #[test]
+    fn session_miss_outside_lock_tolerance() {
+        let t = HiddenTarget {
+            center_mhz: 500.0,
+            q_factor: 32.0,
+            depth: 0.94,
+        };
+        let input = b"lock 505.0\n";
+        let mut out = Vec::new();
+        let outcome = run_session(t, 3, &input[..], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(outcome, SessionOutcome::Missed);
+        assert!(text.contains("MISS!"));
     }
 }
