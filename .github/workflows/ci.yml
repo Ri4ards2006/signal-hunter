@@ -2,19 +2,73 @@ name: Rust CI (Hardened)
 
 on:
   push:
-    branches: [feat/hardening, main]
+    branches: [main, feat/hardening]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
+    name: Build, Lint & Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo build --release
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+
+  docs:
+    name: Docs & Link Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify bilingual READMEs and relative links
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          en = root / "README.md"
+          zh = root / "README.zh-CN.md"
+          assert en.is_file(), "Missing README.md"
+          assert zh.is_file(), "Missing README.zh-CN.md"
+
+          en_text = en.read_text(encoding="utf-8")
+          zh_text = zh.read_text(encoding="utf-8")
+          assert "English | [简体中文](README.zh-CN.md)" in en_text, "Missing zh-CN switcher in README.md"
+          assert "[English](README.md) | 简体中文" in zh_text, "Missing English switcher in README.zh-CN.md"
+
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          errors = []
+          for md in [en, zh]:
+              text = md.read_text(encoding="utf-8")
+              for target in link_re.findall(text):
+                  target = target.strip().split()[0]
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  path_part = target.split("#", 1)[0]
+                  if not path_part:
+                      continue
+                  resolved = (md.parent / path_part).resolve()
+                  if not resolved.exists():
+                      errors.append(f"{md}: broken link -> {target}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Docs check passed: README.md and README.zh-CN.md verified.")
+          PY
